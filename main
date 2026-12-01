@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Offline dictionary. Usage: main -f FROM -t TO word...
+Language pairs = data/<from>-<to>.tsv files; add a language by dropping in a new TSV."""
+import argparse, logging, os, string, sys
+from pathlib import Path
+
+DATA = Path(__file__).resolve().parent / 'data'
+COLOR = sys.stdout.isatty() and 'NO_COLOR' not in os.environ  # plain text when piped
+
+def style(text, code):
+    return f'\033[{code}m{text}\033[0m' if COLOR else text
+
+def entries(src, dst):
+    path = DATA / f'{src}-{dst}.tsv'
+    if not path.exists():
+        pairs = ', '.join(p.stem for p in sorted(DATA.glob('*.tsv')))
+        sys.exit(f'no dictionary {src}-{dst} (available: {pairs})')
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            word, _, trans = line.rstrip('\n').partition('\t')
+            yield word, trans.split('|')
+
+def translate_sentence(src, dst, text):
+    try:
+        from argostranslate import translate  # imported lazily: slow to load, only needed for sentences
+    except ImportError:
+        venv = Path(__file__).resolve().parent / 'venv/bin/python'
+        if venv.exists() and Path(sys.prefix).resolve() != venv.parent.parent.resolve():
+            os.execv(venv, [venv, *sys.argv])  # argos lives in ./venv; rerun there
+        sys.exit('sentence translation needs argos-translate: pip install argostranslate')
+    # stanza (argos's sentence splitter) logs harmless warnings; a filter survives argos resetting its level
+    logging.getLogger('stanza').addFilter(lambda r: r.levelno >= logging.ERROR)
+    langs = {l.code: l for l in translate.get_installed_languages()}
+    t = langs[src].get_translation(langs[dst]) if src in langs and dst in langs else None
+    if not t:
+        sys.exit(f'no argos model {src}->{dst}: argospm update && argospm install translate-{src}_{dst}')
+    uniq = {}  # near-duplicates ("Morning." vs "morning") collapse to the first, best-ranked one
+    for h in t.hypotheses(text, 8):  # ask for extra so ~3 distinct alternatives survive the filter
+        uniq.setdefault(h.value.strip(string.punctuation + string.whitespace).casefold(), h.value)
+    best, *alts = list(uniq.values())[:4]
+    print(style(best, '1;36') + ''.join(f'\n  {style("•", "2")} {style(a, "2")}' for a in alts))
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('-f', '--from', dest='src', help='source language')
+    p.add_argument('-t', '--to', dest='dst', help='target language')
+    p.add_argument('--complete', metavar='PREFIX', help='print completions for PREFIX (used by fish)')
+    p.add_argument('--pairs', action='store_true', help='list available language pairs')
+    p.add_argument('word', nargs='*')
+    a = p.parse_args()
+
+    if a.pairs:
+        print('\n'.join(x.stem for x in sorted(DATA.glob('*.tsv'))))
+    elif not (a.src and a.dst):
+        p.error('-f and -t are required')
+    elif a.complete is not None:
+        pre = a.complete.casefold()
+        n = 0
+        for word, trans in entries(a.src, a.dst):
+            if word.casefold().startswith(pre) and '\t' not in word:
+                print(f"{word}\t{', '.join(trans[:3])}")
+                n += 1
+                if n >= 200:  # shortcut: caps menu size; raise if you want to scroll more
+                    break
+    elif len(a.word) > 1:
+        translate_sentence(a.src, a.dst, ' '.join(a.word))
+    elif a.word:
+        q = ' '.join(a.word).casefold()
+        hits = [(w, t) for w, t in entries(a.src, a.dst) if w.casefold() == q]
+        if not hits:
+            sys.exit(f'not found: {q}')
+        for w, t in hits:
+            print(style(w, '1;36') + ''.join(f'\n  {style("•", "2")} {x}' for x in t))
+    else:
+        p.print_help()
+
+if __name__ == '__main__':
+    main()
